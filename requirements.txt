@@ -1,0 +1,7 @@
+requests>=2.31
+numpy>=1.26
+
+# 선택 — 임베딩 하이브리드(--embed)를 쓸 때만 필요하다.
+# Python 3.14에서는 torch 휠이 없어 설치가 실패할 수 있다.
+# 설치하지 않아도 BM25 검색은 그대로 동작한다.
+# sentence-transformers>=3.0

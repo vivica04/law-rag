@@ -1,0 +1,10 @@
+# 🔴 API 신청 ID — 절대 커밋 금지
+.env
+
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.DS_Store
+.idea/
+.vscode/
