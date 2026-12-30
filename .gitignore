@@ -1,5 +1,7 @@
-# 🔴 API 신청 ID — 절대 커밋 금지
+# 🔴 API 신청 ID·API 키 — 절대 커밋 금지
 .env
+.streamlit/secrets.toml
+secrets.toml
 
 __pycache__/
 *.py[cod]
