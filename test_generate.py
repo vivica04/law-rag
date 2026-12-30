@@ -133,6 +133,19 @@ class Sources(unittest.TestCase):
         self.assertEqual(sum("단위" in b for b in G.gather_source(idx, idx.chunks[0]).blocks), 1)
         self.assertNotIn("(2부)", s.citation)
 
+    def test_table_row_cut_between_fragments_is_joined(self):
+        idx = LawIndex([chunk("[별표 6]", "┌──┬──┐\n│구분│설비│\n├──┼──┤\n│가. 하나│옥내소화전│\n├──┼──┤\n│나. 둘│연결살수설비 및 연│",
+                              kind="별표", title="면제"),
+                        chunk("[별표 6]", "│    │결송수관설비│\n├──┼──┤\n│다. 셋│옥외소화전│\n└──┴──┘\n비고", kind="별표", title="면제 (2부)")])
+        for i, c in enumerate(idx.chunks, 1):
+            c.doc_id = f"1:별표6#{i}"
+        first, second = ("\n".join(G.gather_source(idx, c).blocks) for c in idx.chunks)
+        self.assertIn("결송수관설비", first)
+        self.assertNotIn("다. 셋", first)
+        self.assertIn("나. 둘", second)
+        self.assertNotIn("가. 하나", second)
+        self.assertEqual(second.count("구분"), 1)
+
     def test_on_date_uses_version_in_force(self):
         idx = LawIndex([chunk("제1조", "소화기 옛날", "20200101", doc="a"),
                         chunk("제1조", "소화기 현행", "20250101", doc="b"),

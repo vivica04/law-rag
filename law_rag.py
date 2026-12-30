@@ -604,20 +604,38 @@ TARGETS = [
 ]
 
 
+def covered_from(chunks: list[Chunk]) -> str:
+    """
+    색인한 판으로 온전히 답할 수 있는 첫날. 그 전 날짜는 일부 조문만 남아
+    있는 조문도 '없다'고 답하게 된다. 판은 그 안의 마지막 조문이 시행된 날부터 온전하다.
+    """
+    full: dict[tuple[str, str], str] = {}
+    for c in chunks:
+        k = (c.law_name, c.doc_id.split(":")[0])
+        full[k] = max(full.get(k, ""), c.enforce_date)
+    first: dict[str, str] = {}
+    for (law, _), d in full.items():
+        first[law] = min(first.get(law, d), d)
+    return max(first.values())
+
+
 def build(law_names: list[str], editions_per_law: int = 2,
           embed_model: str | None = None) -> LawIndex:
     chunks: list[Chunk] = []
+    failures: list[str] = []
     for name in law_names:
         print(f"\n▶ {name}")
         eds, err = list_editions(name)
         if not eds:
             print(f"  ✗ 연혁 조회 실패 — 건너뛴다 (추정하지 않는다): {err}")
+            failures.append(name)
             continue
         print(f"  · 연혁 {len(eds)}판 확인 → 최신 {editions_per_law}판 색인")
         for ed in eds[:editions_per_law]:
             law, err = fetch_edition(ed["MST"])
             if law is None:
                 print(f"  ✗ MST={ed['MST']} 전문 조회 실패: {err}")
+                failures.append(f"{name}(시행 {ed['시행일자']})")
                 continue
             cs = chunk_edition(law, ed)
             chunks += cs
@@ -631,7 +649,9 @@ def build(law_names: list[str], editions_per_law: int = 2,
             f"  · 현재 OC: {LAW_API_OC}\n"
             "  · OC 인증 오류라면 open.law.go.kr에서 **서버 IP 등록**을 확인할 것.\n"
             "    (법제처는 OC마다 호출 IP를 등록받는다. 네트워크가 바뀌면 다시 막힌다)")
-    return LawIndex(chunks, embed_model=embed_model)
+    index = LawIndex(chunks, embed_model=embed_model)
+    index.failures = failures
+    return index
 
 
 def main() -> None:
@@ -662,6 +682,11 @@ def main() -> None:
     if a.answer:
         from generate import GenerationError, answer, render
         day = a.date or time.strftime("%Y%m%d")
+        if index.failures:
+            sys.exit(f"\n🔴 불러오지 못한 법령이 있어 답하지 않습니다: {', '.join(index.failures)}")
+        if day < (first := covered_from(index.chunks)):
+            sys.exit(f"\n🔴 색인한 판으로는 {first}부터 답할 수 있습니다. "
+                     "더 앞선 날짜는 --editions로 판 수를 늘리세요.")
         try:
             print("\n" + render(answer(index, a.query, on_date=day), day))
         except GenerationError as e:

@@ -68,6 +68,7 @@ class Answer:
 # ── 원문 → 인용 단위 ─────────────────────────────────────────────────────
 _UNIT = re.compile(r"^\s*(?:[①-⑳]|\d+\s*[.)]|[가-힣]\s*[.)])\s*\S")
 _ROW = re.compile(r"^\s*[├┠┣┌┏└┗]")
+_IN_ROW = re.compile(r"^\s*[│┃]")
 _BOX = re.compile(r"[─-╿]+")
 
 
@@ -95,9 +96,22 @@ def gather_source(index, chunk) -> Source:
     if chunk.heading:
         text = "\n".join(c.text for c in parts if c.heading == chunk.heading)
         return Source(chunk, split_units(text))
-    before = [ln for c in parts[:parts.index(chunk)] for ln in c.text.split("\n")]
+    at = parts.index(chunk)
+    before = [ln for c in parts[:at] for ln in c.text.split("\n")]
+    after = [ln for c in parts[at + 1:] for ln in c.text.split("\n")]
+    lines = chunk.text.split("\n")
     head = _open_table_header(before)
-    return Source(chunk, ([head] if head else []) + split_units(chunk.text))
+    # 조각이 표의 행 중간에서 잘렸으면 그 행을 끝까지 잇는다. 잇지 않으면 "연결살수설비 및 연"
+    # 에서 끊겨 설비 하나가 빠진다 (별표6, 2026-12-31 실제로 겪었다)
+    if head and _IN_ROW.match(lines[0]):
+        cut = next(i for i in range(len(before) - 1, -1, -1) if not _IN_ROW.match(before[i]))
+        lines = before[cut + 1:] + lines
+    if _IN_ROW.match(lines[-1]):
+        for ln in after:
+            if not _IN_ROW.match(ln):
+                break
+            lines.append(ln)
+    return Source(chunk, ([head] if head else []) + split_units("\n".join(lines)))
 
 
 def _open_table_header(before: list[str]) -> str:
@@ -237,30 +251,47 @@ def _call(client, request: dict):
         raise GenerationError(f"Claude API 인증 정보가 없습니다. README의 '답변 생성' 참조 ({e})") from None
 
 
+def ref_numbers(ans: Answer) -> dict[tuple[int, int, int], int]:
+    """인용 → 화면에 찍을 번호. 답에 나온 순서대로 매긴다."""
+    nums: dict[tuple[int, int, int], int] = {}
+    for ln in ans.lines:
+        for r in ln.refs:
+            nums.setdefault(r, len(nums) + 1)
+    return nums
+
+
+def quote(ans: Answer, ref: tuple[int, int, int]) -> str:
+    si, a, b = ref
+    return " ".join(_clean(x) for x in ans.sources[si].blocks[a:b])
+
+
+def dropped_note(ans: Answer) -> str:
+    note = f"근거를 확인할 수 없는 문장 {ans.dropped}개를 버렸습니다."
+    return note + (" 예외나 단서가 빠졌을 수 있으니 원문을 확인하세요." if ans.lines else "")
+
+
 def render(ans: Answer, on_date: str) -> str:
     out: list[str] = []
     if not ans.lines:
         out.append(NO_ANSWER)
         if ans.dropped:
-            out.append(f"(근거를 확인할 수 없는 문장 {ans.dropped}개를 버렸습니다)")
+            out.append(f"⚠ {dropped_note(ans)}")
         if ans.sources:
             out += ["", "찾은 조문 (답의 근거로 쓰지 않음)"]
             out += [f"  · {s.citation}" for s in ans.sources]
         return "\n".join(out)
 
-    nums: dict[tuple[int, int, int], int] = {}
+    nums = ref_numbers(ans)
     for ln in ans.lines:
-        marks = "".join(f"[{nums.setdefault(r, len(nums) + 1)}]" for r in ln.refs)
+        marks = "".join(f"[{nums[r]}]" for r in ln.refs)
         out.append(f"{ln.text} {marks}")
     if ans.partial:
         out.append(PARTIAL)
     if ans.dropped:
-        out.append(f"⚠ 근거를 확인할 수 없는 문장 {ans.dropped}개를 버렸습니다. 예외나 단서가 "
-                   "빠졌을 수 있으니 원문을 확인하세요.")
+        out.append(f"⚠ {dropped_note(ans)}")
     out += ["", "근거 (원문)"]
-    for (si, a, b), n in nums.items():
-        s = ans.sources[si]
-        out.append(f"  [{n}] {s.citation}")
-        out.append(f"      “{' '.join(_clean(x) for x in s.blocks[a:b])}”")
+    for ref, n in nums.items():
+        out.append(f"  [{n}] {ans.sources[ref[0]].citation}")
+        out.append(f"      “{quote(ans, ref)}”")
     out += ["", f"기준일 {on_date}에 시행 중인 조문만 봤습니다. 판정이 아니라 조문 안내입니다."]
     return "\n".join(out)
