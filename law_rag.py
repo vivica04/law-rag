@@ -25,6 +25,12 @@ law_rag.py — 한국 법령 조문·별표 검색 (RAG의 검색 단계)
   조문·부칙만            → 설치 대상 질의를 전혀 못 찾음
   + 별표 통짜 색인       → Recall@5 62%  /  Top-1 12%   (조각 598개)
   + 별표 항목 단위 분할  → Recall@5 75%  /  Top-1 12%   (조각 748개)
+  (여기까지 EVAL 8개. 2026-12-30에 40개로 확대, 검색 로직은 그대로)
+  EVAL 40개              → Recall@5 95%  /  Top-1 48%
+    ⚠ 성능 향상이 아니다. 최초 8개는 여전히 75% / 12%, 추가 32개가 100% / 56%다.
+  + 목 단위 분리·머리줄 가중·n-gram 정규화
+                         → Recall@5 95%  /  Top-1 62%   (조각 806개, 같은 40개)
+  held-out 40개(heldout.py) → Top-1 65% → 78%, Recall@5는 95% 그대로
 
   ⚠ 처음에는 Recall 100%가 나왔으나 가짜였다. 평가를 '질의어가 본문에
     포함되면 통과'로 짰기 때문이다 ("옥내소화전 설치 대상"의 1위가
@@ -39,6 +45,7 @@ law_rag.py — 한국 법령 조문·별표 검색 (RAG의 검색 단계)
   python3 law_rag.py
   python3 law_rag.py -q "창고 스프링클러 설치 기준"
   python3 law_rag.py --editions 3
+  python3 law_rag.py --heldout       # 튜닝에 쓰지 않는 세트로 측정 (합계만)
 """
 
 from __future__ import annotations
@@ -185,6 +192,7 @@ class Chunk:
     article_no: str
     title: str
     text: str
+    heading: str = ""          # 별표의 목 머리줄 ('다. 옥내소화전설비를 설치해야 하는 …')
     tokens: list[str] = field(default_factory=list)
 
     @property
@@ -280,11 +288,11 @@ def chunk_edition(law: dict, meta: dict) -> list[Chunk]:
         # 🔴 별표는 통째로 넣으면 안 된다 — 별표4는 수만 자라 BM25가 희석된다.
         #    2026-12-24 실측: 통짜 색인 시 Recall@5 62% / Top-1 12%.
         #    항목 경계에서 잘라 part로 나눈다.
-        for pi, part in enumerate(_split_table(lines), start=1):
+        for pi, (head, part) in enumerate(_split_items(lines), start=1):
             chunks.append(Chunk(
                 doc_id=f"{meta['MST']}:별표{no}{branch}#{pi}", kind="별표",
                 article_no=label, title=f"{title} ({pi}부)" if pi > 1 else title,
-                enforce_date=ed_date, text=part, **base,
+                enforce_date=ed_date, text=part, heading=head, **base,
             ))
     return chunks
 
@@ -312,6 +320,35 @@ def _split_table(lines: list[str], target: int = 700, hard: int = 1600) -> list[
     if buf:
         parts.append("\n".join(buf))
     return [p for p in parts if p.strip()]
+
+
+# 별표의 '호'(1.)와 '목'(가.) 시작 줄. 줄바꿈으로 잘린 '…한 / 다.'는 뒤에 글이 없어 걸리지 않는다
+_HO = re.compile(r"^\s*\d+\.\s")
+_MOK = re.compile(r"^\s*[가-힣]\.\s+\S")
+
+
+def _split_items(lines: list[str], min_len: int = 200) -> list[tuple[str, str]]:
+    """
+    긴 목(min_len자 이상)은 앞뒤 목과 섞지 않고 따로 떼고, 머리줄을 함께 돌려준다.
+    별표4는 목 하나가 설비 하나라서, 섞이면 '무엇의 설치 대상인지'가 사라진다.
+    짧은 목(별표1의 설비 목록 등)은 합친다 — 낱개로 두면 짧은 조각이 1위를 독차지한다.
+    """
+    blocks: list[list[str]] = []
+    for ln in lines:
+        if not blocks or _MOK.match(ln) or _HO.match(ln):
+            blocks.append([])
+        blocks[-1].append(ln)
+
+    out: list[tuple[str, str]] = []
+    acc: list[str] = []
+    for b in blocks:
+        if _MOK.match(b[0]) and sum(len(x) + 1 for x in b) >= min_len:
+            out += [("", p) for p in _split_table(acc)]
+            acc = []
+            out += [(b[0].strip(), p) for p in _split_table(b)]
+        else:
+            acc += b
+    return out + [("", p) for p in _split_table(acc)]
 
 
 def _flatten_str(node) -> list[str]:
@@ -350,6 +387,20 @@ def tokenize(s: str) -> list[str]:
     return out
 
 
+def query_weights(query: str) -> dict[str, float]:
+    """
+    질의 토큰별 가중치. 단어 하나가 토큰 n개로 쪼개지면 각각 1/√n로 낮춘다.
+    안 그러면 '옥내소화전설비'(토큰 12개)가 '설치'·'대상'(1개씩)을 압도해, 설비 이름을
+    여러 번 언급만 하는 조각이 설치 대상을 정의하는 조각을 이긴다.
+    """
+    w: dict[str, float] = {}
+    for word in _WORD.findall(unicodedata.normalize("NFKC", query)):
+        toks = set(tokenize(word))
+        for t in toks:
+            w[t] = max(w.get(t, 0.0), len(toks) ** -0.5)
+    return w
+
+
 class BM25:
     """Okapi BM25. 법령 질의는 전문용어가 그대로 겹쳐서 어휘 검색이 강하다."""
 
@@ -367,13 +418,13 @@ class BM25:
             for t, p in self.post.items()
         }
 
-    def scores(self, query: list[str]) -> np.ndarray:
+    def scores(self, query: dict[str, float]) -> np.ndarray:
         s = np.zeros(self.N, dtype="float32")
-        for t in set(query):
+        for t, w in query.items():
             p = self.post.get(t)
             if not p:
                 continue
-            idf = self.idf[t]
+            idf = w * self.idf[t]
             for i, f in p:
                 s[i] += idf * (f * (self.k1 + 1)) / (
                     f + self.k1 * (1 - self.b + self.b * self.dl[i] / self.avgdl))
@@ -388,11 +439,17 @@ def _norm(v: np.ndarray) -> np.ndarray:
     return (v - lo) / (hi - lo) if hi > lo else np.zeros_like(v)
 
 
+# 제목·머리줄은 '이 조각이 무엇에 관한 것인지'라 본문보다 무겁게 센다.
+# 2~5배에서 결과가 비슷해 중간값을 쓴다 (2026-12-30).
+TITLE_WEIGHT = 3
+
+
 class LawIndex:
     def __init__(self, chunks: list[Chunk], embed_model: str | None = None):
         self.chunks = chunks
         for c in chunks:
-            c.tokens = tokenize(f"{c.title} {c.text}")
+            c.tokens = (tokenize(f"{c.title} {c.heading}") * TITLE_WEIGHT
+                        + tokenize(c.text))
         self.bm25 = BM25([c.tokens for c in chunks])
         self.emb = self.model = None
         if embed_model:
@@ -413,7 +470,7 @@ class LawIndex:
                    사용승인일이나 준공일이 아니다.
         alpha:   임베딩이 있을 때 섞는 비율 (0=BM25만, 1=임베딩만)
         """
-        s = self.bm25.scores(tokenize(query))
+        s = self.bm25.scores(query_weights(query))
         if self.emb is not None and self.model is not None:
             q = self.model.encode([query], normalize_embeddings=True)[0]
             s = (1 - alpha) * _norm(s) + alpha * _norm(self.emb @ q)
@@ -443,42 +500,88 @@ class LawIndex:
 # ═══════════════════════════════════════════════════════════════════════════
 # 🔴 여기가 이 프로젝트의 진짜 자산이다. 대부분의 RAG에는 정답이 없어서
 #    "붙였다"까지만 말할 수 있다. 여긴 Recall을 숫자로 낼 수 있다.
-#    ⚠ 아래 5개는 착수용 최소 세트다. 30~50개로 늘려야 숫자가 의미를 갖는다.
+#    ⚠ 표본 40개면 1건이 2.5%p다. 몇 %p 차이를 개선으로 읽지 말 것.
 
-# 정답은 '어느 조문/별표여야 하는가'로 지정한다.
+# 정답은 '어느 법령의 어느 조문/별표여야 하는가'로 지정한다.
 # ⚠ 단어 포함 여부로 채점하면 안 된다 — 2026-12-24 실측에서 그렇게 했더니
 #   '옥내소화전 설치 대상' 1위가 제8조(내진설계)인데도 100%가 나왔다. 가짜 점수였다.
-EVAL: list[tuple[str, str]] = [
-    # (질의, 정답으로 인정할 article_no — citation에 이 문자열이 있어야 한다)
-    ("스프링클러설비를 설치하여야 하는 특정소방대상물", "[별표 4]"),
-    ("창고시설 스프링클러설비 바닥면적 기준",          "[별표 4]"),
-    ("옥내소화전설비를 설치하여야 하는 대상",          "[별표 4]"),
-    ("자동화재탐지설비 설치 대상",                     "[별표 4]"),
-    ("소방시설 설치를 면제받을 수 있는 기준",          "[별표 5]"),
-    ("특정소방대상물의 범위와 분류",                   "[별표 2]"),
-    ("건축물 외벽 마감재료의 방화 성능 기준",          "제61조"),
-    ("강화된 소방시설기준을 소급 적용하는 대상",        "제13조"),
+# ⚠ 법령명과 article_no가 모두 '정확히' 같아야 정답이다. 두 법령에 같은 번호가 있고
+#   (제8조, 제34조, [별표 1] …), 부분 일치로 보면 제61조가 제61조의2에도 걸린다.
+# ⚠ 질의는 검색 결과를 보기 전에 확정했고, 틀렸다고 빼거나 고치지 않는다.
+#   정답은 '별표 N과 같다'고 위임만 하는 조문이 아니라 내용이 실제로 있는 곳이다.
+_FIRE = "소방시설 설치 및 관리에 관한 법률 시행령"
+_BLDG = "건축법 시행령"
+
+EVAL: list[tuple[str, str, str]] = [
+    # (질의, 법령명, 정답 article_no)
+    # ── 최초 8개 (2026-12-24)
+    ("스프링클러설비를 설치하여야 하는 특정소방대상물", _FIRE, "[별표 4]"),
+    ("창고시설 스프링클러설비 바닥면적 기준", _FIRE, "[별표 4]"),
+    ("옥내소화전설비를 설치하여야 하는 대상", _FIRE, "[별표 4]"),
+    ("자동화재탐지설비 설치 대상", _FIRE, "[별표 4]"),
+    ("소방시설 설치를 면제받을 수 있는 기준", _FIRE, "[별표 5]"),
+    ("특정소방대상물의 범위와 분류", _FIRE, "[별표 2]"),
+    ("건축물 외벽 마감재료의 방화 성능 기준", _BLDG, "제61조"),
+    ("강화된 소방시설기준을 소급 적용하는 대상", _FIRE, "제13조"),
+    # ── 추가 32개 (2026-12-30, 색인한 두 판의 원문에서 근거 문구 확인)
+    ("단독경보형 감지기를 달아야 하는 건물", _FIRE, "[별표 4]"),
+    ("비상방송설비는 연면적 몇 제곱미터부터 설치하나", _FIRE, "[별표 4]"),
+    ("터널에 설치해야 하는 소방시설", _FIRE, "[별표 4]"),
+    ("오피스텔은 어떤 특정소방대상물로 분류되나", _FIRE, "[별표 2]"),
+    ("강의실의 수용인원은 어떻게 계산하나", _FIRE, "[별표 7]"),
+    ("공사 현장에 두어야 하는 임시소방시설 종류", _FIRE, "[별표 8]"),
+    ("소방시설관리업 등록에 필요한 기술인력", _FIRE, "[별표 9]"),
+    ("소방시설법 위반행위별 과태료 금액", _FIRE, "[별표 10]"),
+    ("건축허가 때 소방서장 동의를 받아야 하는 건물 규모", _FIRE, "제7조"),
+    ("지진에 견디도록 설계해야 하는 소방시설", _FIRE, "제8조"),
+    ("성능위주설계를 해야 하는 아파트 층수", _FIRE, "제9조"),
+    ("단독주택에 갖춰야 하는 소화기와 감지기", _FIRE, "제10조"),
+    ("소화기 내용연수는 몇 년인가", _FIRE, "제19조"),
+    ("방염 처리 대상 물품에 커튼이나 카펫이 포함되나", _FIRE, "제31조"),
+    ("자체점검에서 나온 소화펌프 고장 같은 중대위반사항", _FIRE, "제34조"),
+    ("소방시설관리사 시험 합격 기준 점수", _FIRE, "제44조"),
+    ("대수선에 해당하는 공사 범위", _BLDG, "제3조의2"),
+    ("건축신고만으로 지을 수 있는 소규모 건축물", _BLDG, "제11조"),
+    ("가설건축물 축조 신고 대상", _BLDG, "제15조"),
+    ("조경을 하지 않아도 되는 건축물", _BLDG, "제27조"),
+    ("공개공지를 확보해야 하는 건축물", _BLDG, "제27조의2"),
+    ("거실에서 직통계단까지 보행거리 제한", _BLDG, "제34조"),
+    ("옥상 난간 높이 기준", _BLDG, "제40조"),
+    ("방화구획을 해야 하는 건축물 연면적", _BLDG, "제46조"),
+    ("주요구조부를 내화구조로 해야 하는 건축물", _BLDG, "제56조"),
+    ("60분 방화문과 30분 방화문의 차이", _BLDG, "제64조"),
+    ("대지를 분할할 수 있는 최소 면적", _BLDG, "제80조"),
+    ("일조권 때문에 건물 높이를 제한하는 기준", _BLDG, "제86조"),
+    ("비상용 승강기를 설치해야 하는 건물 높이", _BLDG, "제90조"),
+    ("건축면적과 바닥면적 산정 방법", _BLDG, "제119조"),
+    ("제2종 근린생활시설에 해당하는 용도", _BLDG, "[별표 1]"),
+    ("조경 의무를 위반한 건축물의 이행강제금 금액", _BLDG, "[별표 15]"),
 ]
 
 
-def evaluate(index: LawIndex, k: int = 5) -> float:
+def evaluate(index: LawIndex, k: int = 5, dataset: list[tuple[str, str, str]] = EVAL,
+             detail: bool = True) -> float:
+    """detail=False면 합계만 찍는다 — held-out은 질의별 성패를 보면 train set이 된다."""
     print(f"\n{'─' * 74}\n평가 (Recall@{k}) — 정답 조문을 지정해서 잰다\n{'─' * 74}")
     hit = top1 = 0
-    for q, gold in EVAL:
+    for q, law, gold in dataset:
         res = index.search(q, k=k)
-        ranks = [i for i, (_, c) in enumerate(res) if gold in c.article_no]
+        ranks = [i for i, (_, c) in enumerate(res)
+                 if c.law_name == law and c.article_no == gold]
         ok = bool(ranks)
         hit += ok
         top1 += bool(ranks and ranks[0] == 0)
+        if not detail:
+            continue
         mark = "✅" if ok else "❌"
         pos = f" (순위 {ranks[0] + 1})" if ranks else ""
-        print(f"  {mark} {q}  → 정답 {gold}{pos}")
-        for sc, c in res[:3]:
-            star = " ←" if gold in c.article_no else ""
+        print(f"  {mark} {q}  → 정답 {law} {gold}{pos}")
+        for i, (sc, c) in enumerate(res[:3]):
+            star = " ←" if i in ranks else ""
             print(f"        {sc:7.3f}  {c.citation}{star}")
         if not res:
             print("        (검색 결과 없음)")
-    n = len(EVAL) or 1
+    n = len(dataset) or 1
     print(f"\n  ★ Recall@{k} = {hit}/{n} = {hit / n:.0%}"
           f"   ·   Top-1 정확도 = {top1}/{n} = {top1 / n:.0%}")
     return hit / n
@@ -530,6 +633,8 @@ def main() -> None:
     ap.add_argument("--editions", type=int, default=2, help="법령당 색인할 판 수")
     ap.add_argument("--embed", default=None, help="sentence-transformers 모델명")
     ap.add_argument("-q", "--query", default=None, help="단발 질의")
+    ap.add_argument("--heldout", action="store_true",
+                    help="튜닝에 쓰지 않는 heldout.py로 잰다 (합계만 출력)")
     a = ap.parse_args()
 
     print(f"OC={LAW_API_OC} · 임베딩 사용 가능={HAS_ST}"
@@ -539,6 +644,11 @@ def main() -> None:
     if a.query:
         for sc, c in index.search(a.query, k=5):
             print(f"\n{sc:7.3f}  {c.citation}\n{c.text[:300]}")
+        return
+
+    if a.heldout:
+        from heldout import HELDOUT
+        evaluate(index, k=5, dataset=HELDOUT, detail=False)
         return
 
     evaluate(index, k=5)
@@ -556,8 +666,8 @@ def main() -> None:
 ──────────────────────────────────────────────────────────────────────────
 다음 단계
 ──────────────────────────────────────────────────────────────────────────
-  1. EVAL을 30~50개로 늘린다 → Recall 숫자가 의미를 갖는다
-     (지금은 8개뿐이라 Top-1 12%가 1건 차이로 흔들린다)
+  1. EVAL에 어려운 질의를 보강한다 — 별표4 설비별 설치 대상, 일상어 질의
+     (추가한 32개는 Recall@5가 100%라 개선 여부를 가려내지 못한다)
   2. 생성 단계(AG)를 붙인다 — 지금은 검색(R)만 있다
      찾은 조문만 LLM에 주고 "이것만 보고 답해, 없으면 없다고 해"
   3. 형태소 분석기 (지금은 2~3자 n-gram 간이 토크나이저)
