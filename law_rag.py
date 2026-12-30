@@ -37,7 +37,8 @@ law_rag.py — 한국 법령 조문·별표 검색 (RAG의 검색 단계)
     제8조 내진설계인데도 통과했다). 정답 조문을 지정하는 방식으로 교체했다.
 
 【 의존성 】
-  requests + numpy + 표준 라이브러리. 임베딩(선택)은 --embed로만 쓴다.
+  requests + numpy + 표준 라이브러리. 임베딩(선택)은 --embed로만,
+  anthropic(선택)은 --answer로만 쓴다.
 
 실행:
   cp .env.example .env   # LAW_API_OC 채우기 (law.go.kr Open API 신청 ID)
@@ -45,6 +46,7 @@ law_rag.py — 한국 법령 조문·별표 검색 (RAG의 검색 단계)
   python3 law_rag.py
   python3 law_rag.py -q "창고 스프링클러 설치 기준"
   python3 law_rag.py --editions 3
+  python3 law_rag.py -q "소화기 내용연수" --answer   # 찾은 조문만 근거로 답변
   python3 law_rag.py --heldout       # 튜닝에 쓰지 않는 세트로 측정 (합계만)
 """
 
@@ -465,7 +467,8 @@ class LawIndex:
     def search(self, query: str, k: int = 5, on_date: str | None = None,
                alpha: float = 0.5) -> list[tuple[float, Chunk]]:
         """
-        on_date: 'YYYYMMDD' — 그 시점에 이미 시행 중이던 조문만 본다.
+        on_date: 'YYYYMMDD' — 그 시점에 시행 중이던 조문만 본다. 아직 시행 전인 판과
+                 그 전에 개정되어 밀려난 옛 판은 모두 뺀다.
                  ⚠ 건축·소방 법령의 부칙상 기준시점은 보통 '허가 신청일(심의 포함)'이다.
                    사용승인일이나 준공일이 아니다.
         alpha:   임베딩이 있을 때 섞는 비율 (0=BM25만, 1=임베딩만)
@@ -475,9 +478,13 @@ class LawIndex:
             q = self.model.encode([query], normalize_embeddings=True)[0]
             s = (1 - alpha) * _norm(s) + alpha * _norm(self.emb @ q)
         if on_date:
-            s = s * np.array(
-                [1.0 if (c.enforce_date and c.enforce_date <= on_date) else 0.0
-                 for c in self.chunks], dtype="float32")
+            def key(c): return (c.law_name, c.kind, c.article_no or c.title)
+            latest: dict[tuple, str] = {}
+            for c in self.chunks:
+                if c.enforce_date and c.enforce_date <= on_date:
+                    latest[key(c)] = max(latest.get(key(c), ""), c.enforce_date)
+            s = s * np.array([1.0 if latest.get(key(c)) == c.enforce_date else 0.0
+                              for c in self.chunks], dtype="float32")
 
         seen: set = set()
         out: list[tuple[float, Chunk]] = []
@@ -635,14 +642,34 @@ def main() -> None:
     ap.add_argument("-q", "--query", default=None, help="단발 질의")
     ap.add_argument("--heldout", action="store_true",
                     help="튜닝에 쓰지 않는 heldout.py로 잰다 (합계만 출력)")
+    ap.add_argument("--answer", action="store_true",
+                    help="-q의 질의에 찾은 조문만 근거로 답한다 (Claude API 필요, 유료)")
+    ap.add_argument("--date", default=None, metavar="YYYYMMDD",
+                    help="이 날 시행 중인 조문만 본다 (--answer의 기본값은 오늘)")
     a = ap.parse_args()
+    if a.answer and not a.query:
+        ap.error("--answer는 -q와 함께 쓴다")
+    if a.date:
+        try:
+            time.strptime(a.date, "%Y%m%d")
+        except ValueError:
+            ap.error("--date는 YYYYMMDD 형식의 날짜여야 한다")
 
     print(f"OC={LAW_API_OC} · 임베딩 사용 가능={HAS_ST}"
           f"{'' if HAS_ST else '  → BM25 단독 (정상 동작)'}")
     index = build(TARGETS, editions_per_law=a.editions, embed_model=a.embed)
 
+    if a.answer:
+        from generate import GenerationError, answer, render
+        day = a.date or time.strftime("%Y%m%d")
+        try:
+            print("\n" + render(answer(index, a.query, on_date=day), day))
+        except GenerationError as e:
+            sys.exit(f"\n🔴 답변을 만들지 못했습니다: {e}")
+        return
+
     if a.query:
-        for sc, c in index.search(a.query, k=5):
+        for sc, c in index.search(a.query, k=5, on_date=a.date):
             print(f"\n{sc:7.3f}  {c.citation}\n{c.text[:300]}")
         return
 
@@ -668,8 +695,7 @@ def main() -> None:
 ──────────────────────────────────────────────────────────────────────────
   1. EVAL에 어려운 질의를 보강한다 — 별표4 설비별 설치 대상, 일상어 질의
      (추가한 32개는 Recall@5가 100%라 개선 여부를 가려내지 못한다)
-  2. 생성 단계(AG)를 붙인다 — 지금은 검색(R)만 있다
-     찾은 조문만 LLM에 주고 "이것만 보고 답해, 없으면 없다고 해"
+  2. 생성 단계(generate.py, --answer)의 답변 품질을 잰다 — 아직 평가 세트가 없다
   3. 형태소 분석기 (지금은 2~3자 n-gram 간이 토크나이저)
   4. 임베딩 하이브리드:  pip install sentence-transformers
        python3 law_rag.py --embed <한국어 임베딩 모델>
